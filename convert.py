@@ -3,21 +3,57 @@ import re
 from xml.sax.saxutils import escape
 import io
 
+
+def escape_with_lb(text):
+    """Escape text for XML, rendering each hard return as an explicit
+    <lb/> element instead of a literal newline character."""
+    return '<lb/>'.join(escape(part) for part in text.split('\n'))
+
+
 def convert_keystrokes_to_tei(tsv_bytes, author, title, session, version, output_filename):
+    """Replays a GGXLog keystroke-logging TSV export and reconstructs it as
+    TEI-XML genetic-criticism markup: nested <add>/<del>/<mod> elements
+    showing how the final text was built up and revised, keystroke by
+    keystroke, including corrections, pastes, selections, and deletions."""
     content = tsv_bytes.decode('utf-8', errors='replace')
-    
+
     df = pd.read_csv(io.StringIO(content), sep='\t', skiprows=3)
     first_row = pd.read_csv(io.StringIO(content), sep='\t', nrows=1).to_string()
 
-    keyboard_df = df[df['Device'] == '<KEYBOARD>'].copy()
-    keyboard_df.sort_values(by='Start_time', inplace=True)
-    keyboard_df['Start_clock'] = (
-        keyboard_df['Start_clock']
+    for optional_col in ('Gene_type', 'Selected_text', 'Replaced_text', 'Anchor_position'):
+        if optional_col not in df.columns:
+            df[optional_col] = ''
+
+    # Keep keyboard events plus mouse events that represent a text
+    # selection; everything else (clicks, plain navigation) is irrelevant
+    # to reconstructing the text.
+    relevant_df = df[
+        (df['Device'] == '<KEYBOARD>') |
+        ((df['Device'] == '<MOUSE>') & (df['Gene_type'] == 'select'))
+    ].copy()
+    relevant_df.sort_values(by='Start_time', inplace=True)
+    relevant_df['Start_clock'] = (
+        relevant_df['Start_clock']
         .astype(str)
         .str.replace(':', '', regex=False)
     )
 
     class Token:
+        """A node in the document tree. kind is one of:
+        'add'  - inserted text (type_ is 'nt', 'context', 'continue',
+                 'paste', or a '|'-joined combination such as
+                 'nt|continue').
+        'mod'  - resumption of a sentence left open elsewhere in the
+                 document (type_ is always 'continue', optionally
+                 combined, e.g. 'continue|paste').
+        'del'  - removed text (type_ is 'context', 'pre-context', or a
+                 combination such as 'context|continue').
+        'text' - a plain, unannotated span (rarely used directly; most
+                 leaf text is stored as bare Python strings instead).
+        text is a list whose items are either bare strings or nested
+        Token objects, so structure can be arbitrarily deep (e.g. a
+        deletion nested inside an addition nested inside a deletion)."""
+
         def __init__(self, kind, text, seq=None, id_=None, type_=None):
             self.kind = kind
             self.text = text
@@ -26,9 +62,12 @@ def convert_keystrokes_to_tei(tsv_bytes, author, title, session, version, output
             self.type_ = type_
 
         def visible_length(self):
+            """Number of characters this token contributes to the
+            reconstructed, currently-visible document. Deletions always
+            contribute 0, since their content is no longer present."""
             if self.kind == 'del':
                 return 0
-            if self.kind == 'add':
+            if self.kind in ('add', 'mod'):
                 return sum(
                     t.visible_length() if isinstance(t, Token) else len(t)
                     for t in self.text
@@ -38,19 +77,29 @@ def convert_keystrokes_to_tei(tsv_bytes, author, title, session, version, output
             return len(self.text)
 
         def to_xml(self):
+            """Renders this token (and everything nested inside it) as an
+            XML string."""
             if self.kind == 'text':
-                return escape(self.text)
+                return escape_with_lb(self.text)
             inner = ""
             for t in self.text:
                 if isinstance(t, Token):
                     inner += t.to_xml()
                 else:
-                    inner += escape(t)
+                    inner += escape_with_lb(t)
             if self.kind == 'add':
                 return (
                     '<add seq="' + str(self.seq) +
-                    '" type="context" evidence="' + str(self.id_) +
+                    '" type="' + str(self.type_) +
+                    '" evidence="' + str(self.id_) +
                     '">' + inner + '</add>'
+                )
+            if self.kind == 'mod':
+                return (
+                    '<mod seq="' + str(self.seq) +
+                    '" type="' + str(self.type_) +
+                    '" evidence="' + str(self.id_) +
+                    '">' + inner + '</mod>'
                 )
             if self.kind == 'del':
                 return (
@@ -62,14 +111,91 @@ def convert_keystrokes_to_tei(tsv_bytes, author, title, session, version, output
             return inner
 
     def visible_len(item):
+        """Visible-character count of a single tree item, whether it's a
+        bare string or a Token."""
         if isinstance(item, Token):
             return item.visible_length()
         return len(item)
 
     def sequence_visible_length(items):
+        """Total visible-character count of a list of tree items."""
         return sum(visible_len(item) for item in items)
 
+    SENTENCE_END_CHARS = ('.', '!', '?', '\n')
+
+    def get_visible_text(items):
+        """Reconstructs the currently-visible text of a list of tree
+        items, skipping the contents of any 'del' tokens."""
+        parts = []
+        for item in items:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, Token):
+                if item.kind == 'del':
+                    continue
+                elif item.kind in ('add', 'mod'):
+                    parts.append(get_visible_text(item.text))
+                elif item.kind == 'text':
+                    parts.append(item.text)
+        return ''.join(parts)
+
+    # Tracks add/mod Token objects (at any nesting depth) representing a
+    # sentence that hasn't yet been terminated with . ! ? or a newline.
+    # Consulted by classify_add_type to recognise when new typing is
+    # resuming an unfinished sentence rather than starting a fresh one.
+    open_sentences = set()
+
+    def ends_with_terminator(items):
+        """True if the visible text of `items`, ignoring trailing
+        whitespace, ends in a sentence-terminating character."""
+        text = get_visible_text(items).rstrip()
+        return bool(text) and text[-1] in SENTENCE_END_CHARS
+
+    def find_leaf_owner(tokens, pos):
+        """Returns the innermost add/mod Token that owns the visible
+        character at `pos`, descending through any nesting. Returns None
+        if `pos` doesn't land inside any add/mod token (e.g. it's at or
+        past the end of everything)."""
+        idx, offset = get_visible_index(tokens, pos)
+        if idx >= len(tokens):
+            return None
+        target = tokens[idx]
+        if isinstance(target, Token) and target.kind in ('add', 'mod'):
+            deeper = find_leaf_owner(target.text, offset)
+            return deeper if deeper is not None else target
+        return None
+
+    def classify_add_type(tokens, pos):
+        """Classifies an insertion at visible position `pos` as one of:
+        'nt'       - nothing (non-terminated) precedes it, so it starts a
+                     brand-new sentence.
+        'continue' - it sits exactly at the growing edge of a sentence
+                     that is still open (not yet terminated), meaning the
+                     writer left that sentence unfinished, did something
+                     else, and has now come back to carry on with it.
+                     This holds even if unrelated text already sits after
+                     the insertion point, since that text was written
+                     separately, out of order.
+        'context'  - existing content precedes it, but it isn't at an
+                     open sentence's growing edge: a revision inserted
+                     within content that's already there on both sides."""
+        if pos <= 0:
+            return 'nt'
+        owner_before = find_leaf_owner(tokens, pos - 1)
+        if owner_before is not None and owner_before in open_sentences:
+            owner_at = find_leaf_owner(tokens, pos)
+            if owner_at is not owner_before:
+                return 'continue'
+            return 'context'
+        prefix = get_visible_text(tokens)[:pos].rstrip()
+        if not prefix or prefix[-1] in SENTENCE_END_CHARS:
+            return 'nt'
+        return 'context'
+
     def compact_items(items):
+        """Cleans up a list of tree items: merges adjacent bare strings,
+        drops empty/falsy entries, and recursively compacts the contents
+        of any nested add/mod tokens."""
         compacted = []
         for item in items:
             if item is None:
@@ -83,7 +209,7 @@ def convert_keystrokes_to_tei(tsv_bytes, author, title, session, version, output
                     compacted.append(item)
                 continue
             if isinstance(item, Token):
-                if item.kind == 'add':
+                if item.kind in ('add', 'mod'):
                     item.text = compact_items(item.text)
                     if not item.text:
                         continue
@@ -97,6 +223,10 @@ def convert_keystrokes_to_tei(tsv_bytes, author, title, session, version, output
         return compacted
 
     def get_visible_index(tokens, pos):
+        """Finds the top-level item in `tokens` that contains visible
+        position `pos`, returning (item_index, offset_within_item). If
+        `pos` is at or past the end of everything, returns
+        (len(tokens), 0)."""
         visible_pos = 0
         for i, token in enumerate(tokens):
             length = visible_len(token)
@@ -105,7 +235,189 @@ def convert_keystrokes_to_tei(tsv_bytes, author, title, session, version, output
             visible_pos += length
         return len(tokens), 0
 
+    def pop_leading_dels(tokens, pos):
+        """Zero-length del tokens are invisible, so position-based lookups
+        like get_visible_index skip straight past them. If one is sitting
+        structurally right at visible position `pos` (possibly nested
+        inside an add/mod), this removes and returns it (and any other
+        such dels immediately there, in order) so callers can carry it
+        along instead of losing it when the surrounding text is edited."""
+        collected = []
+        visible_pos = 0
+        idx = 0
+        while idx < len(tokens):
+            item = tokens[idx]
+            length = visible_len(item)
+            if isinstance(item, Token) and item.kind == 'del' and visible_pos == pos:
+                collected.append(tokens.pop(idx))
+                continue
+            if visible_pos + length > pos:
+                if isinstance(item, Token) and item.kind in ('add', 'mod'):
+                    collected.extend(pop_leading_dels(item.text, pos - visible_pos))
+                break
+            visible_pos += length
+            idx += 1
+        return collected
+
+    def pop_leading_zero_length(tokens, pos):
+        """Like pop_leading_dels, but also sweeps up add/mod tokens whose
+        own net visible contribution is zero (e.g. something typed and
+        then immediately fully deleted again within the same still-open
+        buffer), not just del tokens. Used when reconstructing a span
+        that wholesale-absorbs everything sitting at a position,
+        regardless of what kind of token happens to be there."""
+        collected = []
+        visible_pos = 0
+        idx = 0
+        while idx < len(tokens):
+            item = tokens[idx]
+            length = visible_len(item)
+            if length == 0 and visible_pos == pos:
+                collected.append(tokens.pop(idx))
+                continue
+            if visible_pos + length > pos:
+                if isinstance(item, Token) and item.kind in ('add', 'mod'):
+                    collected.extend(pop_leading_zero_length(item.text, pos - visible_pos))
+                break
+            visible_pos += length
+            idx += 1
+        return collected
+
+    def extract_span_smart(tokens, start_pos, length):
+        """Removes and returns a list of items covering `length` visible
+        characters starting at visible position `start_pos` within
+        `tokens`, mutating `tokens` in place. Unlike plain
+        character-by-character extraction, this preserves structure: an
+        add/mod token that falls entirely within the span is kept
+        wholesale, with its own seq/id/type intact, since it was a
+        genuine, separately-typed unit that never survived. A token the
+        span only partially covers is split -- the surviving portion
+        stays behind in `tokens` unchanged, and the consumed portion is
+        extracted as plain content (recursing the same way, with no new
+        wrapper of its own, since it isn't a separate loggable action).
+        Zero-length tokens (already-invisible deletions, or additions
+        that were themselves entirely undone) are carried along in their
+        correct relative position via pop_leading_zero_length."""
+        extracted = []
+        remaining = length
+        extracted.extend(pop_leading_zero_length(tokens, start_pos))
+        idx, offset = get_visible_index(tokens, start_pos)
+        while remaining > 0 and idx < len(tokens):
+            item = tokens[idx]
+            item_len = visible_len(item)
+            if item_len == 0:
+                idx += 1
+                continue
+            available = item_len - offset
+            take = min(available, remaining)
+            if offset == 0 and take == item_len:
+                extracted.append(tokens.pop(idx))
+                remaining -= take
+                extracted.extend(pop_leading_zero_length(tokens, start_pos))
+                idx, offset = get_visible_index(tokens, start_pos)
+                continue
+            if isinstance(item, str):
+                local_start = offset
+                local_end = offset + take
+                before = item[:local_start]
+                middle = item[local_start:local_end]
+                after = item[local_end:]
+                replacement = []
+                if before:
+                    replacement.append(before)
+                if after:
+                    replacement.append(after)
+                tokens[idx:idx + 1] = replacement
+                if middle:
+                    extracted.append(middle)
+                remaining -= take
+                extracted.extend(pop_leading_zero_length(tokens, start_pos))
+                idx, offset = get_visible_index(tokens, start_pos)
+                continue
+            if isinstance(item, Token) and item.kind in ('add', 'mod'):
+                consumed = extract_span_smart(item.text, offset, take)
+                extracted.extend(consumed)
+                remaining -= take
+                extracted.extend(pop_leading_zero_length(tokens, start_pos))
+                idx, offset = get_visible_index(tokens, start_pos)
+                continue
+            if isinstance(item, Token) and item.kind == 'text':
+                local_start = offset
+                local_end = offset + take
+                before = item.text[:local_start]
+                middle = item.text[local_start:local_end]
+                after = item.text[local_end:]
+                replacement = []
+                if before:
+                    replacement.append(Token('text', before))
+                if after:
+                    replacement.append(Token('text', after))
+                tokens[idx:idx + 1] = replacement
+                if middle:
+                    extracted.append(middle)
+                remaining -= take
+                extracted.extend(pop_leading_zero_length(tokens, start_pos))
+                idx, offset = get_visible_index(tokens, start_pos)
+                continue
+            break
+        return extracted
+
+    def merge_adjacent_zero_length(items):
+        """Combines any consecutive run of zero-visible-length items (del
+        tokens, or add/mod tokens whose own net contribution is zero
+        because everything they typed was itself later undone) into a
+        single wrapper del, nesting each original item inside it as-is.
+        This reflects that such a run represents one continuous stretch
+        that was drafted and abandoned before the writer ever moved past
+        it, rather than a set of unrelated, independently-settled
+        deletions that merely happen to sit next to each other. Content
+        with real visible length is left alone and breaks the run."""
+        result = []
+        run = []
+
+        def flush_run():
+            if not run:
+                return
+            if len(run) == 1:
+                result.append(run[0])
+                run.clear()
+                return
+            first = run[0]
+            if isinstance(first, Token) and first.kind == 'del':
+                # `first` is already a del: fold the rest of the run into
+                # it directly rather than wrapping it in another del that
+                # would carry the same evidence. Reclassify it as
+                # pre-context, since as part of a merged group it now
+                # represents content that was never truly settled.
+                first.text = first.text + list(run[1:])
+                first.type_ = 'pre-context'
+                result.append(first)
+            else:
+                result.append(Token(
+                    'del',
+                    list(run),
+                    seq=first.seq,
+                    id_=first.id_,
+                    type_='pre-context'
+                ))
+            run.clear()
+
+        for item in items:
+            length = visible_len(item)
+            if length == 0 and isinstance(item, Token) and item.kind in ('del', 'add', 'mod'):
+                run.append(item)
+            else:
+                flush_run()
+                result.append(item)
+        flush_run()
+        return result
+
     def insert_token(tokens, token, pos):
+        """Inserts `token` into `tokens` at visible position `pos`,
+        splitting a bare string or a 'text' token in two around it if
+        `pos` falls in the middle of one, or descending into an add/mod
+        token if `pos` falls within its span. Falls back to a plain
+        top-level insertion if nothing at `pos` can be split."""
         idx, offset = get_visible_index(tokens, pos)
         if idx >= len(tokens):
             tokens.append(token)
@@ -134,12 +446,26 @@ def convert_keystrokes_to_tei(tsv_bytes, author, title, session, version, output
                     replacement.append(Token('text', after))
                 tokens[idx:idx + 1] = replacement
                 return
-            if target.kind == 'add':
+            if target.kind in ('add', 'mod'):
                 insert_token(target.text, token, offset)
                 return
         tokens.insert(idx, token)
 
-    def delete_char(tokens, pos):
+    def delete_char(tokens, pos, wrap_fn=None):
+        """Removes the visible character at `pos`, returning it (or None
+        if `pos` is out of range). If `wrap_fn` is given (a callable
+        taking the deleted character and returning a Token to wrap it),
+        the wrapper is spliced in atomically at the exact point the
+        character occupied. This matters for two reasons: it keeps the
+        new token in its true textual position relative to any trailing
+        zero-length siblings that already sit right after it (a separate
+        position-based insert_token call could misplace it there, since
+        by the time that runs, the boundary it searches for has already
+        shifted from removing the character); and building the wrapper
+        via a callback, rather than passing in an empty pre-built Token,
+        ensures the wrapper already holds its content by the time this
+        recursion unwinds -- an ancestor add/mod's own compact_items()
+        pass would otherwise see it while still empty and drop it."""
         if pos < 0:
             return None
         idx, offset = get_visible_index(tokens, pos)
@@ -154,6 +480,8 @@ def convert_keystrokes_to_tei(tsv_bytes, author, title, session, version, output
                 replacement = []
                 if before:
                     replacement.append(before)
+                if wrap_fn is not None:
+                    replacement.append(wrap_fn(deleted_char))
                 if after:
                     replacement.append(after)
                 tokens[idx:idx + 1] = replacement
@@ -162,12 +490,23 @@ def convert_keystrokes_to_tei(tsv_bytes, author, title, session, version, output
             if target.kind == 'text':
                 if offset < len(target.text):
                     deleted_char = target.text[offset]
-                    target.text = target.text[:offset] + target.text[offset + 1:]
-                    if not target.text:
-                        tokens.pop(idx)
+                    if wrap_fn is not None:
+                        before = target.text[:offset]
+                        after = target.text[offset + 1:]
+                        replacement = []
+                        if before:
+                            replacement.append(Token('text', before))
+                        replacement.append(wrap_fn(deleted_char))
+                        if after:
+                            replacement.append(Token('text', after))
+                        tokens[idx:idx + 1] = replacement
+                    else:
+                        target.text = target.text[:offset] + target.text[offset + 1:]
+                        if not target.text:
+                            tokens.pop(idx)
                     return deleted_char
-            elif target.kind == 'add':
-                deleted_char = delete_char(target.text, offset)
+            elif target.kind in ('add', 'mod'):
+                deleted_char = delete_char(target.text, offset, wrap_fn)
                 target.text = compact_items(target.text)
                 if not target.text:
                     tokens.pop(idx)
@@ -175,11 +514,15 @@ def convert_keystrokes_to_tei(tsv_bytes, author, title, session, version, output
         return None
 
     def pop_last_visible_char(items):
+        """Removes and returns the last visible character from `items`
+        (scanning from the end, skipping over del tokens and descending
+        into add/mod tokens as needed). Used for pre-context deletions,
+        which always remove the tail of the still-open typing buffer."""
         for i in range(len(items) - 1, -1, -1):
             item = items[i]
             if isinstance(item, Token) and item.kind == 'del':
                 continue
-            if isinstance(item, Token) and item.kind == 'add':
+            if isinstance(item, Token) and item.kind in ('add', 'mod'):
                 deleted_char = pop_last_visible_char(item.text)
                 if deleted_char is not None:
                     item.text = compact_items(item.text)
@@ -198,35 +541,234 @@ def convert_keystrokes_to_tei(tsv_bytes, author, title, session, version, output
                 return deleted_char
         return None
 
+    # The finished document tree (top-level list of Token objects).
     markup_tokens = []
+
+    # The characters typed so far in the current, not-yet-settled run of
+    # typing (a list of bare strings / nested Tokens, mirroring
+    # markup_tokens' own item format). Flushed into markup_tokens as one
+    # add/mod Token once the writer moves elsewhere or the run ends.
     current_add = []
     current_add_pos = None
     current_add_seq = None
     current_add_id = None
+
+    # True if the run about to be flushed is a direct continuation of an
+    # interrupted add/mod/del (see flush_current_add and the "|continue"
+    # type suffix), with current_add_inherited_type holding the base type
+    # ('nt' / 'context' / 'continue') it should inherit rather than being
+    # freshly classified.
+    current_add_resumes_after_del = False
+    current_add_inherited_type = None
+
+    # A selection (mouse click-drag or double-click) waiting to be
+    # consumed by whatever keyboard action follows it.
+    pending_selection = None
+
+    # (position, base_type) recorded when a "regular" deletion removes
+    # the trailing edge of an existing token; if typing resumes at that
+    # exact position next, it inherits base_type + "|continue" instead of
+    # being freshly classified from its new surroundings.
+    pending_inherit_after_regular_delete = None
+
+    # True if the character just appended to current_add was a sentence
+    # terminator, so that a following space closes out the run instead of
+    # extending it into the next sentence.
     sentence_end_pending = False
+
+    # True right after a pre-context deletion succeeds; the next typed
+    # character triggers a flush-and-restart of current_add (see the main
+    # loop) so the resumed typing can be tagged "|continue".
     pending_flush_after_pre_context_del = False
+
+    # The most recently created "context" del Token (and the position its
+    # removed content ended at), so consecutive single-character
+    # backspaces reaching into already-settled text merge into one del
+    # instead of each becoming a separate element.
     last_context_del = None
     last_context_del_end_pos = None
 
     def flush_current_add():
+        """Settles the in-progress current_add buffer into markup_tokens
+        as a single add or mod Token (mod specifically for a 'continue'
+        classification), classifying it via classify_add_type unless it's
+        resuming an interrupted run, in which case it inherits that run's
+        base type with "|continue" appended. Returns the base type of
+        whatever was just flushed ('nt' / 'context' / 'continue'), or
+        None if the buffer was empty -- callers use this to pass the type
+        along to typing that resumes immediately after an interruption."""
         nonlocal current_add, current_add_pos, current_add_seq, current_add_id
+        nonlocal current_add_resumes_after_del, current_add_inherited_type
+        flushed_base_type = None
         if current_add:
             cleaned = compact_items(current_add.copy())
             if cleaned:
-                new_token = Token(
-                    'add',
-                    cleaned,
-                    seq=current_add_seq,
-                    id_=current_add_id
-                )
+                if current_add_resumes_after_del and current_add_inherited_type is not None:
+                    add_type = current_add_inherited_type
+                    final_type = add_type + '|continue'
+                else:
+                    add_type = classify_add_type(markup_tokens, current_add_pos)
+                    final_type = add_type
+                flushed_base_type = add_type
+                if add_type == 'continue':
+                    new_token = Token(
+                        'mod',
+                        cleaned,
+                        seq=current_add_seq,
+                        id_=current_add_id,
+                        type_=final_type
+                    )
+                else:
+                    new_token = Token(
+                        'add',
+                        cleaned,
+                        seq=current_add_seq,
+                        id_=current_add_id,
+                        type_=final_type
+                    )
                 insert_token(markup_tokens, new_token, current_add_pos)
+                if add_type in ('nt', 'continue') and not ends_with_terminator(cleaned):
+                    open_sentences.add(new_token)
         current_add = []
         current_add_pos = None
         current_add_seq = None
         current_add_id = None
+        current_add_resumes_after_del = False
+        current_add_inherited_type = None
+        return flushed_base_type
+
+    def insert_special_addition(text, pos, seq, id_, extra_type):
+        """Inserts an addition that arrives as one complete, atomic chunk
+        rather than being built up character-by-character (currently used
+        for pastes). Still runs the insertion point through the normal
+        nt/context/continue classification, but tags the result with a
+        fixed type (e.g. 'paste') so these stay distinguishable from
+        ordinary typed additions."""
+        nonlocal pending_inherit_after_regular_delete
+        if not text:
+            return
+        flush_current_add()
+        pending_inherit_after_regular_delete = None
+        base_type = classify_add_type(markup_tokens, pos)
+        if base_type == 'continue':
+            new_token = Token('mod', [text], seq=seq, id_=id_, type_=extra_type)
+        else:
+            new_token = Token('add', [text], seq=seq, id_=id_, type_=extra_type)
+        insert_token(markup_tokens, new_token, pos)
+        if base_type in ('nt', 'continue') and not ends_with_terminator([text]):
+            open_sentences.add(new_token)
+
+    def consume_selection(selected_text, start_pos, seq, id_):
+        """Removes a span of text that was selected (via mouse click-drag
+        or double-click) just before this keystroke event. Three cases:
+        (1) the whole selection falls within text just typed and not yet
+        flushed -- an immediate self-correction, extracted from
+        current_add and tagged 'pre-context'; (2) the selection sits at
+        the growing edge of an existing, still-open token -- extracted
+        via extract_span_smart (preserving whole-token structure and
+        splitting partially-consumed boundary tokens), merged where
+        possible via merge_adjacent_zero_length, tagged 'pre-context', and
+        nested into the token it extends; (3) otherwise, a plain
+        character-by-character removal from already-settled text, tagged
+        'context'."""
+        nonlocal pending_flush_after_pre_context_del, last_context_del, last_context_del_end_pos
+        nonlocal pending_inherit_after_regular_delete
+        if not selected_text:
+            return
+        pending_inherit_after_regular_delete = None
+        length = len(selected_text)
+        is_pre_context = (
+            current_add_pos is not None
+            and bool(current_add)
+            and start_pos >= current_add_pos
+            and start_pos + length <= current_add_pos + sequence_visible_length(current_add)
+        )
+        if is_pre_context:
+            rel_pos = start_pos - current_add_pos
+            extracted = []
+            for _ in range(length):
+                extracted.extend(pop_leading_dels(current_add, rel_pos))
+                ch = delete_char(current_add, rel_pos)
+                if ch is None:
+                    break
+                extracted.append(ch)
+            extracted = compact_items(extracted)
+            if extracted:
+                del_token = Token(
+                    'del',
+                    extracted,
+                    seq=seq,
+                    id_=id_,
+                    type_='pre-context'
+                )
+                insert_token(current_add, del_token, rel_pos)
+                pending_flush_after_pre_context_del = True
+            return
+        if current_add:
+            flush_current_add()
+        owner_before = find_leaf_owner(markup_tokens, start_pos - 1) if start_pos > 0 else None
+        owner_after = find_leaf_owner(markup_tokens, start_pos + length)
+        is_growing_edge = (owner_before is not None) and (owner_after is not owner_before)
+        if is_growing_edge:
+            extracted = extract_span_smart(markup_tokens, start_pos, length)
+            extracted = compact_items(extracted)
+            extracted = merge_adjacent_zero_length(extracted)
+            if extracted:
+                del_token = Token(
+                    'del',
+                    extracted,
+                    seq=seq,
+                    id_=id_,
+                    type_='pre-context'
+                )
+                owner_before.text.append(del_token)
+            last_context_del = None
+            last_context_del_end_pos = None
+            return
+        extracted = []
+        for _ in range(length):
+            extracted.extend(pop_leading_dels(markup_tokens, start_pos))
+            ch = delete_char(markup_tokens, start_pos)
+            if ch is None:
+                break
+            extracted.append(ch)
+        extracted = compact_items(extracted)
+        if extracted:
+            del_token = Token(
+                'del',
+                extracted,
+                seq=seq,
+                id_=id_,
+                type_='context'
+            )
+            insert_token(markup_tokens, del_token, start_pos)
+        last_context_del = None
+        last_context_del_end_pos = None
 
     def handle_deletion(delete_pos, seq, id_, allow_pre_context=False):
+        """Handles a single BACK_SPACE/DELETE keystroke at `delete_pos`.
+        Four cases: (1) if `allow_pre_context` is set (a backspace) and
+        the deletion lands on the tail of the still-open current_add
+        buffer, the character is popped from the buffer itself and
+        wrapped in a 'pre-context' del nested inside it (merging with an
+        existing trailing pre-context del if there is one), and the
+        buffer is flagged to flush-and-restart on the next typed
+        character; (2) if it lands right where the previous 'context' del
+        ended (one position before, since backspace's caret moves left
+        each press), it merges into that same del, prepended, rather than
+        creating a new one; (3) if it lands at exactly the same position
+        the previous 'context' del ended at (DELETE's caret doesn't move,
+        so the next character shifts into the same index each press), it
+        likewise merges into that del, but appended, since the characters
+        now arrive in left-to-right order; (4) otherwise it's a fresh
+        'context' deletion from already-settled text, inserted atomically
+        via delete_char's wrap_fn so it lands at its exact former textual
+        position -- and if it happens to remove the trailing edge of the
+        token that owns it, that token's base type is recorded so typing
+        resuming at this position next inherits it (see
+        pending_inherit_after_regular_delete and the main loop)."""
         nonlocal pending_flush_after_pre_context_del, last_context_del, last_context_del_end_pos
+        nonlocal pending_inherit_after_regular_delete
         if delete_pos < 0:
             return
         current_visible_len = sequence_visible_length(current_add)
@@ -267,25 +809,87 @@ def convert_keystrokes_to_tei(tsv_bytes, author, title, session, version, output
             and last_context_del_end_pos is not None
             and delete_pos == last_context_del_end_pos - 1
         ):
+            pre_owner = find_leaf_owner(markup_tokens, delete_pos)
+            is_trailing_edge = False
+            if pre_owner is not None:
+                next_owner = find_leaf_owner(markup_tokens, delete_pos + 1)
+                is_trailing_edge = (next_owner is not pre_owner)
             deleted_char = delete_char(markup_tokens, delete_pos)
             if deleted_char is not None:
                 last_context_del.text.insert(0, deleted_char)
                 last_context_del_end_pos = delete_pos
+                if is_trailing_edge and pre_owner is not None:
+                    _base = pre_owner.type_.split('|')[0]
+                    if _base in ('nt', 'context', 'continue'):
+                        pending_inherit_after_regular_delete = (delete_pos, _base)
             return
-        deleted_char = delete_char(markup_tokens, delete_pos)
+        if (
+            last_context_del is not None
+            and last_context_del_end_pos is not None
+            and delete_pos == last_context_del_end_pos
+        ):
+            # Forward-delete (DELETE key) continuation: the caret position
+            # doesn't move -- the following character shifts left into the
+            # same index on every repeated press. Chars therefore arrive in
+            # left-to-right reading order, so append rather than prepend.
+            # last_context_del_end_pos is left unchanged, since the position
+            # this del "ends" at is still delete_pos.
+            pre_owner = find_leaf_owner(markup_tokens, delete_pos)
+            is_trailing_edge = False
+            if pre_owner is not None:
+                next_owner = find_leaf_owner(markup_tokens, delete_pos + 1)
+                is_trailing_edge = (next_owner is not pre_owner)
+            deleted_char = delete_char(markup_tokens, delete_pos)
+            if deleted_char is not None:
+                last_context_del.text.append(deleted_char)
+                if is_trailing_edge and pre_owner is not None:
+                    _base = pre_owner.type_.split('|')[0]
+                    if _base in ('nt', 'context', 'continue'):
+                        pending_inherit_after_regular_delete = (delete_pos, _base)
+            return
+        pre_owner = find_leaf_owner(markup_tokens, delete_pos)
+        is_trailing_edge = False
+        if pre_owner is not None:
+            next_owner = find_leaf_owner(markup_tokens, delete_pos + 1)
+            is_trailing_edge = (next_owner is not pre_owner)
+        created = []
+
+        def _wrap_context_del(ch):
+            t = Token('del', [ch], seq=seq, id_=id_, type_="context")
+            created.append(t)
+            return t
+
+        deleted_char = delete_char(markup_tokens, delete_pos, wrap_fn=_wrap_context_del)
         if deleted_char is not None:
-            del_token = Token(
-                'del',
-                [deleted_char],
-                seq=seq,
-                id_=id_,
-                type_="context"
-            )
-            insert_token(markup_tokens, del_token, delete_pos)
+            del_token = created[0]
             last_context_del = del_token
             last_context_del_end_pos = delete_pos
+            if is_trailing_edge and pre_owner is not None:
+                _base = pre_owner.type_.split('|')[0]
+                if _base in ('nt', 'context', 'continue'):
+                    pending_inherit_after_regular_delete = (delete_pos, _base)
 
-    for _, row in keyboard_df.iterrows():
+    # Main replay loop: walks every keyboard/selection event in
+    # chronological order, updating markup_tokens and current_add to
+    # reflect it.
+    for _, row in relevant_df.iterrows():
+        if row['Device'] == '<MOUSE>':
+            # A text selection. Remember it; it's consumed by whatever
+            # keyboard action follows (backspace/delete removes it
+            # outright, typing a character or pasting replaces it). A
+            # bare modifier key like SHIFT held for a capital letter does
+            # not consume it, so it survives until real input arrives.
+            sel_caret = int(row.get('Caret_position', 0))
+            sel_anchor = int(row.get('Anchor_position', 0))
+            sel_text_raw = row.get('Selected_text', '')
+            sel_text = '' if pd.isna(sel_text_raw) else str(sel_text_raw).replace('<NL>', '\n')
+            if sel_text:
+                pending_selection = {
+                    'text': sel_text,
+                    'start': min(sel_caret, sel_anchor),
+                }
+            continue
+
         key = str(row['Input']).strip()
         pos = int(row.get('Caret_position', 0))
         seq = str(row.get('Start_clock', 0))
@@ -295,41 +899,91 @@ def convert_keystrokes_to_tei(tsv_bytes, author, title, session, version, output
             char = ' '
         elif key == 'ENTER':
             char = '\n'
+        elif key == 'TAB':
+            char = '\t'
         elif key == 'BACK_SPACE':
+            if pending_selection is not None:
+                consume_selection(pending_selection['text'], pending_selection['start'], seq, id_)
+                pending_selection = None
+                continue
             handle_deletion(pos, seq, id_, allow_pre_context=True)
             continue
         elif key in {'DELETE', 'DEL', 'FORWARD_DELETE'}:
+            if pending_selection is not None:
+                consume_selection(pending_selection['text'], pending_selection['start'], seq, id_)
+                pending_selection = None
+                continue
             handle_deletion(pos, seq, id_)
             continue
-        elif any(mod in key for mod in ['SHIFT', 'CTRL', 'ALT', 'LEFT', 'RIGHT', 'UP', 'DOWN', 'CAPS', 'UCAPS']):
+        elif key == '<KEYBOARD_PASTE>':
+            # Caret_position on a paste row is where the cursor ends up
+            # *after* pasting, so the insertion point is that position
+            # minus the pasted text's own length.
+            paste_id = id_
+            if pending_selection is not None:
+                consume_selection(pending_selection['text'], pending_selection['start'], seq, id_)
+                pending_selection = None
+                paste_id = f"{id_}i"
+            pasted_raw = row.get('Selected_text', '')
+            pasted_text = '' if pd.isna(pasted_raw) else str(pasted_raw).replace('<NL>', '\n')
+            insert_pos = max(0, pos - len(pasted_text))
+            insert_special_addition(pasted_text, insert_pos, seq, paste_id, 'paste')
+            pending_flush_after_pre_context_del = False
+            last_context_del = None
+            last_context_del_end_pos = None
+            continue
+        elif key == '<KEYBOARD_COPY>':
+            continue
+        elif any(mod in key for mod in ['SHIFT', 'CTRL', 'CONTROL', 'COMMAND', 'ALT', 'LEFT', 'RIGHT', 'UP', 'DOWN', 'CAPS', 'UCAPS']):
             continue
         else:
             char = key
+
+        if pending_selection is not None:
+            consume_selection(pending_selection['text'], pending_selection['start'], seq, id_)
+            pending_selection = None
+            # This single logged row represents two distinct actions: the
+            # removal of the selection, and this character's insertion.
+            # Give the insertion its own evidence value so every encoded
+            # action stays uniquely identifiable, rather than sharing the
+            # deletion's id.
+            id_ = f"{id_}i"
 
         last_context_del = None
         last_context_del_end_pos = None
 
         if pending_flush_after_pre_context_del:
-            flush_current_add()
+            # A pre-context deletion just fired; flush the interrupted
+            # buffer and start a fresh one for this character, tagged as
+            # a continuation of whatever was flushed.
+            interrupted_type = flush_current_add()
             pending_flush_after_pre_context_del = False
             current_add_pos = pos
             current_add_seq = seq
             current_add_id = id_
+            current_add_resumes_after_del = True
+            current_add_inherited_type = interrupted_type
+            pending_inherit_after_regular_delete = None
+            sentence_end_pending = False
             current_add.append(char)
-            if sentence_end_pending and char == ' ':
-                flush_current_add()
-                sentence_end_pending = False
-            elif char in {'.', '!', '?', '\n'}:
+            if char in {'.', '!', '?', '\n'}:
                 sentence_end_pending = True
-            else:
-                sentence_end_pending = False
             continue
 
         if current_add_pos is None or pos != current_add_pos + sequence_visible_length(current_add):
+            # The caret jumped somewhere non-contiguous with the current
+            # buffer: settle it and start a new one here. If this
+            # position exactly matches where a trailing-edge regular
+            # deletion just occurred, inherit its type as a continuation.
             flush_current_add()
             current_add_pos = pos
             current_add_seq = seq
             current_add_id = id_
+            sentence_end_pending = False
+            if pending_inherit_after_regular_delete is not None and pending_inherit_after_regular_delete[0] == pos:
+                current_add_resumes_after_del = True
+                current_add_inherited_type = pending_inherit_after_regular_delete[1]
+            pending_inherit_after_regular_delete = None
 
         current_add.append(char)
 
@@ -351,12 +1005,13 @@ def convert_keystrokes_to_tei(tsv_bytes, author, title, session, version, output
     time_match = re.search(r'(\d{2}:\d{2}:\d{2})', first_row)
     time = time_match.group(1) if time_match else ""
 
+    # Render the finished tree to XML.
     final_xml = ""
     for token in markup_tokens:
         if isinstance(token, Token):
             final_xml += token.to_xml()
         else:
-            final_xml += escape(token)
+            final_xml += escape_with_lb(token)
 
     lines = [
         '<?xml version="1.0" encoding="UTF-8"?>',
